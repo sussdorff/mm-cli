@@ -185,8 +185,20 @@ Export to MT940/STA (for accounting software), CSV, OFX, CAMT.053, XLS, or Numbe
 
 ```bash
 mm export --from 2025-01-01 --to 2025-12-31 --format csv -o ~/export.csv
-mm export --account "DE89..." --format sta
+mm export --account "DE89..." --from 2025-12-01 --format sta -o ~/statement.sta
 ```
+
+The MT940 file (`sta`) is written by `mm` itself, in the layout MoneyMoney
+uses: one statement per booking day for one account (`--account` is required),
+with opening and closing balances counted back from the account's current
+balance. Transactions the bank has not booked yet are left out, because an
+accounting import would turn them into statement rows; `--include-pending`
+writes them, and the balances from their day on then are not the bank's.
+
+The other formats are files MoneyMoney writes into its own app container.
+macOS keeps other programs out of that folder unless the calling app may
+access data from other apps, so `-o` can fail for them with a message that
+says so.
 
 ### View investment portfolio
 

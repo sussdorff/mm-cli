@@ -294,6 +294,42 @@ class TestExportFunctions:
         assert tx.amount == Decimal("3500.00")
         assert tx.category_name == "Gehalt"
 
+    @patch("mm_cli.applescript.run_applescript", return_value="/container/tmp/export.plist")
+    def test_inline_only_export_refuses_a_file_path(self, _mock_run: MagicMock) -> None:
+        with pytest.raises(AppleScriptError, match="file instead of the data"):
+            export_accounts(inline_only=True)
+
+    @patch("mm_cli.applescript._run_export_script")
+    def test_export_accounts_tells_a_missing_balance_from_zero(
+        self, mock_export: MagicMock, sample_plist_accounts: list[dict]
+    ) -> None:
+        account = next(item for item in sample_plist_accounts if not item.get("group"))
+        mock_export.return_value = [
+            account,
+            {**account, "balance": []},
+            {**account, "balance": [[]]},
+        ]
+
+        assert [acc.balance_reported for acc in export_accounts()] == [True, False, False]
+
+    @patch("mm_cli.applescript._run_export_script")
+    def test_export_transactions_keeps_what_a_statement_line_needs(
+        self, mock_export: MagicMock, sample_plist_transactions: list[dict]
+    ) -> None:
+        item = {
+            **sample_plist_transactions[0],
+            "bookingText": "Gutschrift",
+            "bankCode": "BYLADEM1001",
+            "category": "Einnahmen\\Gehalt",
+            "booked": False,
+        }
+        mock_export.return_value = {"transactions": [item]}
+
+        tx = export_transactions()[0]
+
+        assert (tx.booking_text, tx.counterparty_bank_code) == ("Gutschrift", "BYLADEM1001")
+        assert (tx.category_path, tx.booked) == ("Einnahmen\\Gehalt", False)
+
     @patch("mm_cli.applescript._run_export_script")
     def test_export_transactions_with_filters(self, mock_export: MagicMock) -> None:
         """Test export_transactions builds correct AppleScript with filters."""

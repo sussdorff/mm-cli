@@ -3,6 +3,7 @@
 import json
 import re
 import tomllib
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -2045,106 +2046,40 @@ class TestExportCommand:
     """Tests for the export CLI command."""
 
     @patch("mm_cli.cli.export_transactions")
-    def test_export_sta_format(self, mock_export: MagicMock) -> None:
-        """Test export command with MT940/STA format."""
-        mock_export.return_value = "/tmp/export.sta"
-
-        result = runner.invoke(app, ["export", "--format", "sta"])
-
-        assert result.exit_code == 0
-        assert result.stdout.strip() == "/tmp/export.sta"
-        assert result.stderr == ""
-
-    @patch("mm_cli.cli.export_transactions")
-    def test_export_csv_format(self, mock_export: MagicMock) -> None:
-        """Test export command with CSV format."""
+    def test_export_other_format_prints_moneymoneys_file(self, mock_export: MagicMock) -> None:
+        """A format MoneyMoney writes itself is requested with the range and account given."""
         mock_export.return_value = "/tmp/export.csv"
 
-        result = runner.invoke(app, ["export", "--format", "csv"])
+        result = runner.invoke(
+            app,
+            ["export", "--format", "csv", "-a", "Girokonto", "--from", "2024-01-01",
+             "--to", "2024-12-31"],
+        )
 
         assert result.exit_code == 0
         assert result.stdout.strip() == "/tmp/export.csv"
-
-    @patch("mm_cli.cli.export_transactions")
-    def test_export_ofx_format(self, mock_export: MagicMock) -> None:
-        """Test export command with OFX format."""
-        mock_export.return_value = "/tmp/export.ofx"
-
-        result = runner.invoke(app, ["export", "--format", "ofx"])
-
-        assert result.exit_code == 0
-        assert result.stdout.strip() == "/tmp/export.ofx"
-
-    @patch("mm_cli.cli.export_transactions")
-    def test_export_with_date_range(self, mock_export: MagicMock) -> None:
-        """Test export command with date range."""
-        mock_export.return_value = "/tmp/export.sta"
-
-        result = runner.invoke(
-            app,
-            [
-                "export",
-                "--from",
-                "2024-01-01",
-                "--to",
-                "2024-12-31",
-                "--format",
-                "sta",
-            ],
-        )
-
-        assert result.exit_code == 0
         mock_export.assert_called_once_with(
-            account_id=None,
+            account_id="Girokonto",
             from_date=date(2024, 1, 1),
             to_date=date(2024, 12, 31),
-            export_format="sta",
+            export_format="csv",
         )
 
     @patch("mm_cli.cli.export_transactions")
-    def test_export_with_account(self, mock_export: MagicMock) -> None:
-        """Test export command with account filter."""
-        mock_export.return_value = "/tmp/export.sta"
+    def test_export_names_the_container_when_the_file_cannot_be_read(
+        self, mock_export: MagicMock, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "MoneyMoney-1.csv"
+        source.write_text("x")
+        source.chmod(0)
+        mock_export.return_value = str(source)
 
         result = runner.invoke(
-            app,
-            [
-                "export",
-                "--account",
-                "DE89370400440532013000",
-                "--format",
-                "sta",
-            ],
+            app, ["export", "--format", "csv", "--output", str(tmp_path / "out.csv")]
         )
 
-        assert result.exit_code == 0
-        mock_export.assert_called_once_with(
-            account_id="DE89370400440532013000",
-            from_date=None,
-            to_date=None,
-            export_format="sta",
-        )
-
-    @patch("shutil.copy")
-    @patch("mm_cli.cli.export_transactions")
-    def test_export_with_output_path(self, mock_export: MagicMock, mock_copy: MagicMock) -> None:
-        """Test export command with --output saves to specified path."""
-        mock_export.return_value = "/tmp/export.sta"
-
-        result = runner.invoke(
-            app,
-            [
-                "export",
-                "--format",
-                "sta",
-                "--output",
-                "/tmp/my_export.sta",
-            ],
-        )
-
-        assert result.exit_code == 0
-        assert "Exported to" in result.output
-        mock_copy.assert_called_once()
+        assert result.exit_code == 1
+        assert "app container" in " ".join(result.output.split())
 
     def test_export_plist_format_rejected(self) -> None:
         """Test that plist format is rejected with helpful message."""
@@ -2166,6 +2101,207 @@ class TestExportCommand:
 
         assert result.exit_code == 1
         assert "Invalid date format" in result.output
+
+
+class TestExportStatement:
+    """`mm export --format sta` writes the MT940 file from the transaction data."""
+
+    ACCOUNT = Account(
+        id="uuid-giro",
+        name="Girokonto",
+        account_number="DE89370400440532013000",
+        bank_name="Testbank",
+        balance=Decimal("500.00"),
+        iban="DE89370400440532013000",
+    )
+    OTHER = Account(
+        id="uuid-other",
+        name="Girokonto Zwei",
+        account_number="DE27100777770209299700",
+        bank_name="Testbank",
+        balance=Decimal("1.00"),
+        iban="DE27100777770209299700",
+    )
+
+    @staticmethod
+    def _tx(tx_id: str, day: date, amount: str, **changes) -> Transaction:
+        values = {
+            "id": tx_id,
+            "account_id": "uuid-giro",
+            "booking_date": day,
+            "value_date": day,
+            "amount": Decimal(amount),
+            "currency": "EUR",
+            "name": "Example GmbH",
+            "purpose": "Invoice",
+        }
+        return Transaction(**{**values, **changes})
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_writes_the_booked_transactions_of_the_named_account(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock, tmp_path: Path
+    ) -> None:
+        mock_accounts.return_value = [self.OTHER, self.ACCOUNT]
+        mock_tx.return_value = [
+            self._tx("3", date(2026, 12, 5), "-40.00"),
+            self._tx("2", date(2026, 12, 1), "-9.00", booked=False, purpose="Pending"),
+            self._tx("1", date(2026, 12, 1), "-10.00"),
+        ]
+        target = tmp_path / "out.sta"
+
+        result = runner.invoke(
+            app,
+            ["export", "-a", "de89 3704 0044 0532 0130 00", "--from", "2026-12-01",
+             "--to", "2026-12-02", "-o", str(target)],
+        )
+
+        assert result.exit_code == 0, result.output
+        # Read up to now, whatever --to says: the balances are counted back from today's.
+        mock_tx.assert_called_with(
+            account_id="uuid-giro", from_date=date(2026, 12, 1), inline_only=True
+        )
+        text = target.read_bytes().decode("latin-1")
+        assert ":60F:C261201EUR550,00" in text and ":62F:C261201EUR540,00" in text
+        assert text.count(":61:") == 1 and "Pending" not in text
+        assert "1 pending transaction(s) left out" in result.output
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_without_output_prints_the_path_of_a_file_it_wrote(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock
+    ) -> None:
+        mock_accounts.return_value = [self.ACCOUNT]
+        mock_tx.return_value = [self._tx("1", date(2026, 12, 1), "-10.00")]
+
+        result = runner.invoke(app, ["export", "-a", "uuid-giro"])
+
+        assert result.exit_code == 0, result.output
+        written = Path(result.stdout.strip())
+        try:
+            assert written.read_bytes().startswith(b"\r\n:20:STARTUMS")
+        finally:
+            written.unlink()
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_include_pending_says_the_balances_are_not_the_banks(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock, tmp_path: Path
+    ) -> None:
+        mock_accounts.return_value = [self.ACCOUNT]
+        mock_tx.return_value = [self._tx("1", date(2026, 12, 1), "-9.00", booked=False)]
+        target = tmp_path / "out.sta"
+
+        result = runner.invoke(
+            app, ["export", "-a", "uuid-giro", "--include-pending", "-o", str(target)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert b":61:2612011201DR9,00" in target.read_bytes()
+        assert "not the bank's" in " ".join(result.output.split())
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_account_is_required_and_must_name_exactly_one(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock
+    ) -> None:
+        mock_accounts.return_value = [
+            self.ACCOUNT,
+            Account(id="uuid-twin", name="Girokonto", account_number="1", bank_name="B",
+                    balance=Decimal("0")),
+        ]
+
+        missing = runner.invoke(app, ["export", "--format", "sta"])
+        ambiguous = runner.invoke(app, ["export", "-a", "Girokonto"])
+        unknown = runner.invoke(app, ["export", "-a", "Sparbuch"])
+
+        assert (missing.exit_code, ambiguous.exit_code, unknown.exit_code) == (1, 1, 1)
+        assert "pass --account" in missing.output
+        assert "2 accounts" in ambiguous.output and "no account" in unknown.output
+        mock_tx.assert_not_called()
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_statement_that_cannot_state_a_balance_writes_no_file(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock, tmp_path: Path
+    ) -> None:
+        mock_accounts.return_value = [self.ACCOUNT]
+        mock_tx.return_value = [self._tx("1", date(2026, 12, 1), "-10.00", currency="USD")]
+        target = tmp_path / "out.sta"
+
+        result = runner.invoke(app, ["export", "-a", "uuid-giro", "-o", str(target)])
+
+        assert result.exit_code == 1
+        assert "USD" in result.output and not target.exists()
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_balance_that_changes_during_the_export_writes_no_file(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock, tmp_path: Path
+    ) -> None:
+        """A debit booked between the two reads is in the list but not in the first balance."""
+        mock_accounts.side_effect = [
+            [self.ACCOUNT],
+            [replace(self.ACCOUNT, balance=Decimal("470.00"))],
+        ]
+        mock_tx.return_value = [self._tx("1", date(2026, 12, 1), "-30.00")]
+        target = tmp_path / "out.sta"
+
+        result = runner.invoke(app, ["export", "-a", "uuid-giro", "-o", str(target)])
+
+        assert result.exit_code == 1
+        assert "changed during the export" in " ".join(result.output.split())
+        assert not target.exists()
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_account_sharing_its_number_with_another_is_refused(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock
+    ) -> None:
+        card = replace(
+            self.ACCOUNT, id="uuid-card", name="Card", account_number="XXX-12345", iban=""
+        )
+        mock_accounts.return_value = [card, replace(card, id="uuid-card-2", name="Card Two")]
+
+        result = runner.invoke(app, ["export", "-a", "uuid-card"])
+
+        assert result.exit_code == 1
+        assert "Card Two" in result.output and "share the account number" in result.output
+        mock_tx.assert_not_called()
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_range_without_booked_transactions_leaves_no_statement_at_the_path(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock, tmp_path: Path
+    ) -> None:
+        """An earlier statement left there would pass for this export's result."""
+        mock_accounts.return_value = [self.ACCOUNT]
+        mock_tx.return_value = [self._tx("1", date(2026, 12, 1), "-9.00", booked=False)]
+        target = tmp_path / "out.sta"
+        target.write_bytes(b"earlier statement")
+
+        result = runner.invoke(app, ["export", "-a", "uuid-giro", "-o", str(target)])
+
+        assert result.exit_code == 0, result.output
+        assert "no file written" in " ".join(result.output.split())
+        assert not target.exists()
+
+    @patch("mm_cli.cli.export_accounts")
+    @patch("mm_cli.cli.export_transactions")
+    def test_offsetting_bookings_during_the_export_write_no_file(
+        self, mock_tx: MagicMock, mock_accounts: MagicMock, tmp_path: Path
+    ) -> None:
+        """A debit before and its reversal after the transaction read leave the balance equal."""
+        mock_accounts.return_value = [self.ACCOUNT]
+        debit = self._tx("1", date(2026, 12, 1), "-30.00")
+        mock_tx.side_effect = [[debit], [self._tx("2", date(2026, 12, 1), "30.00"), debit]]
+        target = tmp_path / "out.sta"
+
+        result = runner.invoke(app, ["export", "-a", "uuid-giro", "-o", str(target)])
+
+        assert result.exit_code == 1
+        assert "changed during the export" in " ".join(result.output.split())
+        assert not target.exists()
 
 
 class TestSuggestRulesCommand:

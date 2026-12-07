@@ -45,6 +45,7 @@ class Account:
     bank_name: str
     balance: Decimal
     currency: str = "EUR"
+    balance_reported: bool = True  # False: MoneyMoney gave no balance and `balance` is 0
     account_type: AccountType = AccountType.OTHER
     owner: str = ""
     iban: str = ""
@@ -133,6 +134,9 @@ class Transaction:
     account_name: str = ""
     booked: bool = True
     counterparty_iban: str = ""
+    counterparty_bank_code: str = ""
+    booking_text: str = ""
+    category_path: str = ""  # MoneyMoney's full path, levels separated by a backslash
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
