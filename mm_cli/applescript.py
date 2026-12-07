@@ -100,13 +100,14 @@ def _parse_plist_file(file_path: str) -> dict | list:
         return plistlib.load(f)
 
 
-def _run_export_script(script: str) -> dict | list:
+def _run_export_script(script: str, *, inline_only: bool = False) -> dict | list:
     """Run an export AppleScript and parse the plist result.
 
     MoneyMoney returns plist data directly as XML string.
 
     Args:
         script: AppleScript that returns plist data.
+        inline_only: Refuse a file path as the answer instead of reading the file.
 
     Returns:
         Parsed plist content.
@@ -117,6 +118,10 @@ def _run_export_script(script: str) -> dict | list:
     if result.startswith("<?xml") or result.startswith("<plist"):
         return _parse_plist_data(result)
 
+    if inline_only:
+        raise AppleScriptError(
+            "MoneyMoney answered with a file instead of the data; its files are not read here."
+        )
     # Fallback: treat as file path (older behavior)
     return _parse_plist_file(result)
 
@@ -186,7 +191,21 @@ def _extract_balance(balance_data: list | None) -> tuple[Decimal, str]:
     return Decimal("0"), "EUR"
 
 
-def export_accounts() -> list[Account]:
+def _reports_balance(balance_data: object) -> bool:
+    """Whether the balance structure holds an amount, in either shape `_extract_balance` reads."""
+    if not isinstance(balance_data, list) or not balance_data:
+        return False
+    inner = balance_data[0]
+    if isinstance(inner, list):
+        return len(inner) >= 2 and _is_amount(inner[0])
+    return _is_amount(inner)
+
+
+def _is_amount(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def export_accounts(*, inline_only: bool = False) -> list[Account]:
     """Export all accounts from MoneyMoney.
 
     MoneyMoney returns a flat list where group items (group=True) act as
@@ -197,7 +216,7 @@ def export_accounts() -> list[Account]:
         List of Account objects with group names assigned.
     """
     script = 'tell application "MoneyMoney" to export accounts'
-    data = _run_export_script(script)
+    data = _run_export_script(script, inline_only=inline_only)
 
     accounts = []
     group_stack: list[str] = []
@@ -230,6 +249,7 @@ def export_accounts() -> list[Account]:
             bank_name=item.get("bankName", item.get("bankCode", "")),
             balance=balance,
             currency=currency,
+            balance_reported=_reports_balance(item.get("balance")),
             account_type=_parse_account_type(item.get("type", "other")),
             owner=item.get("owner", ""),
             iban=iban,
@@ -347,6 +367,8 @@ def export_transactions(
     from_date: date | None = None,
     to_date: date | None = None,
     export_format: str = "plist",
+    *,
+    inline_only: bool = False,
 ) -> list[Transaction] | str:
     """Export transactions from MoneyMoney.
 
@@ -390,7 +412,7 @@ def export_transactions(
     # For non-plist formats, return the file path directly
     if export_format != "plist":
         return run_applescript(script)
-    data = _run_export_script(script)
+    data = _run_export_script(script, inline_only=inline_only)
 
     # Transaction export returns a dict with 'transactions' key
     if isinstance(data, dict):
@@ -435,6 +457,9 @@ def export_transactions(
             comment=item.get("comment", ""),
             booked=item.get("booked", True),
             counterparty_iban=str(item.get("accountNumber", "")),
+            counterparty_bank_code=str(item.get("bankCode", "")),
+            booking_text=item.get("bookingText", ""),
+            category_path=category_path or "",
         )
         transactions.append(transaction)
 
@@ -443,7 +468,9 @@ def export_transactions(
     # cross-account queries can tell which account each transaction belongs to.
     if any(tx.account_id and not tx.account_name for tx in transactions):
         try:
-            name_by_id = {acc.id: acc.name for acc in export_accounts()}
+            name_by_id = {
+                acc.id: acc.name for acc in export_accounts(inline_only=inline_only)
+            }
         except Exception:
             name_by_id = {}
         for tx in transactions:

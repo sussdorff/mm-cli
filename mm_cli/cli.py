@@ -1,5 +1,6 @@
 """Main CLI entrypoint for mm-cli."""
 
+import tempfile
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -40,6 +41,7 @@ from mm_cli.applescript import (
 )
 from mm_cli.config import Config, load_config, write_config
 from mm_cli.models import Account, CategoryType, CategoryUsage
+from mm_cli.mt940 import Mt940Error, account_identification, build_statement
 from mm_cli.output import (
     OutputFormat,
     console,
@@ -466,11 +468,121 @@ def category_usage(
         handle_applescript_error(e)
 
 
+def _export_statement(
+    account: str | None,
+    start: date | None,
+    end: date | None,
+    output: str | None,
+    include_pending: bool,
+) -> None:
+    """Write one account's MT940 file from the plist export and report its path."""
+    if not account:
+        print_error("The sta format holds one account with its balances: pass --account.")
+        raise typer.Exit(1)
+    wanted = account.replace(" ", "").casefold()
+    accounts = export_accounts(inline_only=True)
+    matches = [
+        acc
+        for acc in accounts
+        if wanted
+        in {
+            value.replace(" ", "").casefold()
+            for value in (acc.id, acc.iban, acc.account_number, acc.name)
+            if value
+        }
+    ]
+    if len(matches) != 1:
+        found = "no account" if not matches else f"{len(matches)} accounts"
+        print_error(f"'{account}' names {found}; pass an account ID, IBAN or unique name.")
+        raise typer.Exit(1)
+    target = matches[0]
+
+    try:
+        identification = account_identification(target)
+        twins = [
+            acc.name
+            for acc in accounts
+            if acc.id != target.id and _identification_or_none(acc) == identification
+        ]
+        if twins:
+            raise Mt940Error(
+                f"Account '{target.name}' and '{twins[0]}' share the account number the "
+                "statement is identified by, so the file would not say which one it is."
+            )
+
+        # No end date: the balances are counted back from the account's current balance.
+        exported = export_transactions(account_id=target.id, from_date=start, inline_only=True)
+        transactions = [tx for tx in exported if tx.account_id == target.id]
+
+        # The balance and the transactions are separate reads. A transaction MoneyMoney
+        # books between them is in the list but not in the balance, which shifts every
+        # balance. Both are read again: an unchanged balance and an unchanged list
+        # leave no moment at which a booking can have come in between.
+        after = [acc for acc in export_accounts(inline_only=True) if acc.id == target.id]
+        again = export_transactions(account_id=target.id, from_date=start, inline_only=True)
+        if (
+            len(after) != 1
+            or (after[0].balance, after[0].balance_reported)
+            != (target.balance, target.balance_reported)
+            or again != exported
+        ):
+            raise Mt940Error(
+                f"The balance or the transactions of account '{target.name}' changed during "
+                "the export, so the statement's balances would be wrong. Run the export again."
+            )
+        data = build_statement(target, transactions, last_day=end, include_pending=include_pending)
+    except Mt940Error as e:
+        print_error(str(e))
+        raise typer.Exit(1) from e
+
+    pending = sum(
+        1 for tx in transactions if not tx.booked and (end is None or tx.booking_date <= end)
+    )
+    if pending and include_pending:
+        print_warning(
+            f"{pending} pending transaction(s) written; the balances from their day on "
+            "are not the bank's."
+        )
+    elif pending:
+        print_info(f"{pending} pending transaction(s) left out.")
+    output_path = Path(output).expanduser() if output else None
+    if not data:
+        # An earlier statement left at the path would pass for this export's result.
+        if output_path and output_path.is_file():
+            output_path.unlink()
+            print_warning(
+                "No booked transactions in the range; no file written and the earlier "
+                f"file at {output_path} removed."
+            )
+        else:
+            print_warning("No booked transactions in the range; no file written.")
+        return
+
+    if output_path:
+        output_path.write_bytes(data)
+        print_success(f"Exported to: {output_path}")
+    else:
+        with tempfile.NamedTemporaryFile(prefix="MoneyMoney-", suffix=".sta", delete=False) as f:
+            f.write(data)
+        print(f.name)
+
+
+def _identification_or_none(account: Account) -> str | None:
+    try:
+        return account_identification(account)
+    except Mt940Error:
+        return None
+
+
 @app.command("export")
 def export_file(
     account: Annotated[
         str | None,
-        typer.Option("--account", "-a", help="Filter by account ID, IBAN, or name"),
+        typer.Option(
+            "--account",
+            "-a",
+            help="Filter by account ID, IBAN, or name (required for sta)",
+        ),
     ] = None,
     from_date: Annotated[
         str | None,
@@ -491,15 +603,26 @@ def export_file(
         str | None,
         typer.Option("--output", "-o", help="Output file path (default: print temp file path)"),
     ] = None,
+    include_pending: Annotated[
+        bool,
+        typer.Option(
+            "--include-pending",
+            help="sta: also write transactions the bank has not booked yet",
+        ),
+    ] = False,
 ) -> None:
     """Export transactions to a file (MT940, CSV, OFX, etc.).
 
     Exports transactions from MoneyMoney to various file formats.
     By default exports to MT940/STA format for import into accounting software.
 
+    The MT940 file is written by mm itself for one account, in MoneyMoney's
+    layout, and holds booked transactions only. The other formats are files
+    MoneyMoney writes into its app container.
+
     Examples:
-        mm export --from 2024-01-01 --to 2024-12-31
-        mm export -a "DE89370400440532013000" -f sta -o ~/transactions.sta
+        mm export -a "DE89370400440532013000" --from 2024-01-01 --to 2024-12-31
+        mm export -a "DE89370400440532013000" --format sta -o ~/transactions.sta
         mm export --format csv --from 2024-01-01
     """
     try:
@@ -517,6 +640,13 @@ def export_file(
         # Parse dates
         start = parse_date(from_date) if from_date else None
         end = parse_date(to_date) if to_date else None
+
+        if export_format == "sta":
+            _export_statement(account, start, end, output, include_pending)
+            return
+        if include_pending:
+            print_error("--include-pending applies to the sta format only.")
+            raise typer.Exit(1)
 
         # Export transactions
         result = export_transactions(
@@ -536,11 +666,23 @@ def export_file(
                 from pathlib import Path
 
                 output_path = Path(output).expanduser()
+                try:
+                    with Path(temp_path).open("rb"):
+                        pass
+                except PermissionError as e:
+                    print_error(
+                        f"Cannot read MoneyMoney's export file {temp_path}: macOS keeps "
+                        "other programs out of MoneyMoney's app container. Allow the "
+                        "calling app to access data from other apps, or use --format sta."
+                    )
+                    raise typer.Exit(1) from e
                 shutil.copy(temp_path, output_path)
                 print_success(f"Exported to: {output_path}")
             else:
                 print(temp_path)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         handle_applescript_error(e)
 
